@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bilibili-downloader"
+version = "2.0.0"
+description = "Feature-complete Bilibili video, audio, danmaku, subtitle & cover downloader with native macOS app and CLI."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "requests>=2.31.0",
+    "yt-dlp>=2026.3.17",
+]
+
+[project.scripts]
+bili-cli = "bili_cli:main"
+
+[tool.setuptools.packages.find]
+include = ["bili_downloader*"]

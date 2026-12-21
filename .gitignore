@@ -23,6 +23,12 @@ cmake_install.cmake
 build.ninja
 .ninja_*
 
-# Runtime outputs
+# Runtime & Packaging outputs
 downloads/
+dist/
+build/
+*.egg-info/
+*.spec
+macos/.build/
+macos/.swiftpm/
 *.log

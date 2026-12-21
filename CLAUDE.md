@@ -1,44 +1,45 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+This file provides guidance to coding agents when working with code in this repository.
 
 ## Commands
 
 ```bash
-# Install dependencies (uses uv)
+# Install Python dependencies (uses uv)
 uv venv && source .venv/bin/activate && uv pip install -r requirements.txt
 
-# Run all tests
-python3 -m unittest discover -s tests -p "test_*.py"
+# Run all Python unit tests
+python3 -m unittest discover -s tests -p "test_*.py" -v
 
-# Run a single test
-python3 -m unittest tests.test_bili_cli.TestExtractVideoId.test_extract_bvid_from_standard_url
+# Run CLI diagnostics
+python3 bili_cli.py doctor
+
+# Build native SwiftUI macOS binary only
+cd macos && swift build -c release
+
+# Build standalone signed BiliDownloader.app + .dmg + .zip
+bash scripts/build_macos_app.sh
 ```
-
-There is no lint step configured.
 
 ## Architecture
 
-Single-entry CLI: `bili_cli.py`. Three subcommands via `argparse`:
+1. **Core Python Engine (`bili_downloader/`)**:
+   - `url_utils.py`: Sanitizes shell escapes (`\?`, `\&`, `\=`), extracts URLs from Bilibili share text, expands bare `BV`/`av`/`ep`/`ss` IDs, resolves short links (`b23.tv`, `bili2233.cn`) with headers and caching (skipping redundant HTTP requests on direct `bilibili.com` URLs), and parses `--parts "1,3,5-8"`.
+   - `api.py`: Queries UGC (`x/web-interface/view`), PGC Bangumi (`pgc/view/web/season`), and subtitle tracks (`x/player/v2`).
+   - `auth.py`: Supports Bilibili Web QR Code login (`cookies.txt` saved at `0600` in `~/Library/Application Support/BiliDownloader/cookies.txt`), `--cookies`, and `--cookies-from-browser`.
+   - `danmaku.py`: Downloads raw/deflated XML danmaku and converts to collision-managed `.ass` scrolling subtitles; converts JSON subtitles to `.srt`.
+   - `exporter.py`: Unified `export_media(ExportRequest)` handling `video`, `audio`, `video_only`, `danmaku`, `cover`, `subtitle`, and `metadata` modes with descending quality/codec fallback selectors and `--progress-json` JSON-Lines streaming.
+   - `system.py`: Discovers `ffmpeg`/`ffprobe` across bundled resources, `/opt/homebrew/bin`, `/usr/local/bin`, and `PATH`.
+2. **CLI & IPC Entry (`bili_cli.py`)**:
+   - Subcommands: `info`, `download-video`, `download-audio`, `export`, `auth`, `doctor`.
+   - Preserves backward-compatible public symbols and exit codes (`CliError` -> `2`, `KeyboardInterrupt` -> `130`).
+3. **Native macOS Desktop App (`macos/`)**:
+   - SwiftUI macOS 14+ application (`BiliDownloader.app`) communicating with bundled `Contents/Resources/engine/bili-engine/bili-engine` (or `.venv` in dev mode) via `EngineBridge.swift`.
+   - Packaged and ad-hoc signed via `scripts/build_macos_app.sh` with CoreGraphics-generated `AppIcon.icns` (`scripts/generate_app_icon.swift`).
 
-- `info` — query video metadata via Bilibili view API (`VIEW_API`)
-- `download-video` — download video via `yt-dlp`
-- `download-audio` — download audio via `yt-dlp` + FFmpeg post-processing
+## Key Conventions
 
-`main()` routes parsed args to feature functions and normalizes exit codes: `CliError` → 2, `KeyboardInterrupt` → 130.
-
-## Key conventions
-
-- **Lazy imports**: `_require_requests()` / `_require_yt_dlp()` import on first use and raise `CliError` with install hints if missing — never import `requests` or `yt_dlp` at module level.
-- **Error handling**: feature functions raise `CliError` for expected failures; `main()` handles stderr output and exit code mapping. Use `CliError` for user-facing errors, not bare exceptions.
-- **URL handling pipeline** (layered, each step builds on the prior):
-  1. `_sanitize_input_url()` — strip shell escapes (`\?`, `\&`, `\=`) from pasted links
-  2. `resolve_redirect()` — follow short-link redirects (b23.tv etc.)
-  3. `_validate_video_url()` — enforce `bilibili.com` / `b23.tv` hosts only
-  4. `extract_video_id()` — parse `bvid` or `aid` from the normalized URL
-- **Download format strategy**: quality-first with descending fallback chain. Video: `_build_video_format_selector` builds `bestvideo[height<=N]+bestaudio` candidates ending in `best`. Audio: `_build_audio_format_selector` tries `bestaudio[abr>=320]` down to `best`.
-- **Multi-part handling**: default is single-part (`noplaylist=True`); `--all-parts` downloads the full playlist.
-- **Cookie support**: `--cookies-from-browser` (e.g. `chrome`, `firefox`, `safari`) passes cookies to yt-dlp to bypass Bilibili's 412/geo-restriction.
-- **Defaults**: video output → `downloads/video`, audio output → `downloads/audio`, audio format → `mp3` @ 192kbps, video container → `mp4`.
-- **JSON output**: use `_print_json(obj)` (sets `ensure_ascii=False`).
-- **Keep artifacts untracked**: `downloads/`, caches, venv, IDE files are in `.gitignore`.
+- Keep `requests` and `yt_dlp` lazily imported via `_require_requests()` / `_require_yt_dlp()` in `bili_downloader/exceptions.py`.
+- Raise `CliError` (with optional `code` and `hint`) for expected user/network/dependency errors.
+- Avoid `@State` macro dependencies in `macos/` views when `@Published` view-model state suffices so builds succeed under both Xcode and standalone CommandLineTools.
+- Keep build/runtime outputs (`downloads/`, `dist/`, `build/`, `macos/.build/`, `.venv/`) untracked in `.gitignore`.

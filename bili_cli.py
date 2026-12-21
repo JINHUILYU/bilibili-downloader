@@ -1,328 +1,288 @@
 #!/usr/bin/env python3
-"""CLI tool for inspecting and downloading Bilibili videos."""
+"""CLI and IPC engine for inspecting, downloading, and exporting Bilibili media."""
 
 from __future__ import annotations
 
 import argparse
 import json
-import os
-import re
 import sys
-from dataclasses import dataclass
 from typing import Any
-from urllib.parse import parse_qs, urlparse
 
+from bili_downloader import (
+    ALLOWED_VIDEO_HOSTS,
+    BILIBILI_API_HEADERS,
+    VIDEO_QUALITY_ORDER,
+    AuthConfig,
+    CliError,
+    ExportRequest,
+    VideoId,
+    __version__,
+    _build_audio_format_selector,
+    _build_video_format_selector,
+    _quality_fallback_chain,
+    _require_requests,
+    _require_yt_dlp,
+    _sanitize_input_url,
+    _validate_video_url,
+    doctor_report,
+    download_audio,
+    download_video,
+    export_media,
+    extract_video_id,
+    fetch_account_status,
+    fetch_basic_video_info,
+    fetch_video_info,
+    generate_login_qrcode,
+    logout_saved_account,
+    poll_login_qrcode,
+    resolve_redirect,
+)
 
-VIEW_API = "https://api.bilibili.com/x/web-interface/view"
-VIDEO_QUALITY_ORDER = ["2160", "1440", "1080", "720", "480", "360"]
-ALLOWED_VIDEO_HOSTS = {"www.bilibili.com", "bilibili.com", "b23.tv", "www.b23.tv"}
-BILIBILI_API_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/124.0.0.0 Safari/537.36"
-    ),
-    "Referer": "https://www.bilibili.com/",
-    "Origin": "https://www.bilibili.com",
-    "Accept": "application/json, text/plain, */*",
-    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-}
-
-
-@dataclass
-class VideoId:
-    kind: str
-    value: str
-
-
-class CliError(RuntimeError):
-    """Expected runtime error caused by invalid input or dependency issues."""
-
-
-def _require_requests():
-    try:
-        import requests
-
-        return requests
-    except ImportError as exc:
-        raise CliError("Missing dependency: requests. Run `pip install -r requirements.txt`.") from exc
-
-
-def _require_yt_dlp():
-    try:
-        from yt_dlp import YoutubeDL
-        from yt_dlp.utils import DownloadError
-
-        return YoutubeDL, DownloadError
-    except ImportError as exc:
-        raise CliError("Missing dependency: yt-dlp. Run `pip install -r requirements.txt`.") from exc
-
-
-def resolve_redirect(url: str) -> str:
-    requests = _require_requests()
-    try:
-        response = requests.get(url, timeout=10, allow_redirects=True)
-        response.raise_for_status()
-        return response.url
-    except requests.RequestException:
-        return url
-
-
-def extract_video_id(url: str) -> VideoId:
-    """Extract BV or av id from any supported Bilibili URL."""
-    normalized = resolve_redirect(_sanitize_input_url(url))
-
-    bv_match = re.search(r"(BV[0-9A-Za-z]{10})", normalized)
-    if bv_match:
-        return VideoId(kind="bvid", value=bv_match.group(1))
-
-    av_match = re.search(r"av(\d+)", normalized, flags=re.IGNORECASE)
-    if av_match:
-        return VideoId(kind="aid", value=av_match.group(1))
-
-    parsed = urlparse(normalized)
-    query = parse_qs(parsed.query)
-    if "bvid" in query and query["bvid"]:
-        return VideoId(kind="bvid", value=query["bvid"][0])
-    if "aid" in query and query["aid"]:
-        return VideoId(kind="aid", value=query["aid"][0])
-
-    raise CliError("Cannot parse BV/av from URL. Please provide a valid Bilibili video URL.")
-
-
-def _sanitize_input_url(url: str) -> str:
-    stripped = url.strip()
-    # Support pasted shell-escaped links like "...\\?a\\=1\\&b\\=2"
-    return re.sub(r"\\([?&=])", r"\1", stripped)
-
-
-def _validate_video_url(url: str) -> str:
-    normalized = resolve_redirect(_sanitize_input_url(url))
-    parsed = urlparse(normalized)
-    if parsed.scheme not in {"http", "https"} or parsed.netloc not in ALLOWED_VIDEO_HOSTS:
-        raise CliError("Invalid Bilibili URL. Please provide a bilibili.com or b23.tv link.")
-    return normalized
-
-
-def _quality_fallback_chain(quality: str) -> list[str]:
-    if quality == "best":
-        return VIDEO_QUALITY_ORDER
-    if quality not in VIDEO_QUALITY_ORDER:
-        raise CliError(f"Unsupported quality value: {quality}")
-    return VIDEO_QUALITY_ORDER[VIDEO_QUALITY_ORDER.index(quality) :]
-
-
-def _build_video_format_selector(quality: str) -> str:
-    heights = _quality_fallback_chain(quality)
-    parts: list[str] = []
-    for height in heights:
-        parts.append(f"bestvideo[height<={height}]+bestaudio")
-    for height in heights:
-        parts.append(f"best[height<={height}]")
-    parts.append("best")
-    return "/".join(parts)
-
-
-def _build_audio_format_selector() -> str:
-    return "/".join(
-        [
-            "bestaudio[abr>=320]",
-            "bestaudio[abr>=256]",
-            "bestaudio[abr>=192]",
-            "bestaudio[abr>=128]",
-            "bestaudio",
-            "best[height<=1080]",
-            "best[height<=720]",
-            "best[height<=480]",
-            "best",
-        ]
-    )
-
-
-def _api_get_json(api_url: str, params: dict[str, Any], api_name: str) -> dict[str, Any]:
-    requests = _require_requests()
-    try:
-        response = requests.get(api_url, params=params, headers=BILIBILI_API_HEADERS, timeout=10)
-        response.raise_for_status()
-        return response.json()
-    except requests.RequestException as exc:
-        raise CliError(f"{api_name} request failed: {exc}") from exc
-    except ValueError as exc:
-        raise CliError(f"{api_name} returned invalid JSON.") from exc
-
-
-def fetch_basic_video_info(url: str) -> dict[str, Any]:
-    normalized = _validate_video_url(url)
-    video_id = extract_video_id(normalized)
-    params = {video_id.kind: video_id.value}
-
-    payload = _api_get_json(VIEW_API, params=params, api_name="Bilibili view API")
-    if payload.get("code") != 0:
-        raise CliError(f"Bilibili view API error: {payload.get('message', 'unknown error')}")
-
-    data = payload.get("data", {})
-    stat = data.get("stat", {})
-    return {
-        "title": data.get("title", ""),
-        "description": data.get("desc", ""),
-        "play_count": stat.get("view", 0),
-        "danmaku_count": stat.get("danmaku", 0),
-        "bvid": data.get("bvid", ""),
-        "aid": data.get("aid", 0),
-        "url": f"https://www.bilibili.com/video/{data.get('bvid', '')}" if data.get("bvid") else url,
-    }
-
-
-def download_video(
-    url: str,
-    output_dir: str,
-    quality: str,
-    container: str,
-    all_parts: bool = False,
-    cookies_from_browser: str | None = None,
-) -> None:
-    YoutubeDL, DownloadError = _require_yt_dlp()
-    normalized = _validate_video_url(url)
-    try:
-        os.makedirs(output_dir, exist_ok=True)
-    except OSError as exc:
-        raise CliError(f"Cannot create output directory `{output_dir}`: {exc}") from exc
-
-    options = {
-        "format": _build_video_format_selector(quality),
-        "outtmpl": os.path.join(output_dir, "%(title).120s [%(id)s].%(ext)s"),
-        "merge_output_format": container,
-        "noplaylist": not all_parts,
-    }
-    if cookies_from_browser:
-        options["cookiesfrombrowser"] = (cookies_from_browser,)
-
-    try:
-        with YoutubeDL(options) as ydl:
-            ydl.download([normalized])
-    except DownloadError as exc:
-        raise CliError(f"Video download failed: {exc}") from exc
-
-
-def download_audio(
-    url: str,
-    output_dir: str,
-    audio_format: str,
-    audio_quality: str,
-    all_parts: bool = False,
-    cookies_from_browser: str | None = None,
-) -> None:
-    YoutubeDL, DownloadError = _require_yt_dlp()
-    normalized = _validate_video_url(url)
-    try:
-        os.makedirs(output_dir, exist_ok=True)
-    except OSError as exc:
-        raise CliError(f"Cannot create output directory `{output_dir}`: {exc}") from exc
-
-    options = {
-        "format": _build_audio_format_selector(),
-        "outtmpl": os.path.join(output_dir, "%(title).120s [%(id)s].%(ext)s"),
-        "noplaylist": not all_parts,
-        "postprocessors": [
-            {
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": audio_format,
-                "preferredquality": audio_quality,
-            }
-        ],
-    }
-    if cookies_from_browser:
-        options["cookiesfrombrowser"] = (cookies_from_browser,)
-
-    try:
-        with YoutubeDL(options) as ydl:
-            ydl.download([normalized])
-    except DownloadError as exc:
-        raise CliError(f"Audio download failed: {exc}") from exc
+__all__ = [
+    "ALLOWED_VIDEO_HOSTS",
+    "BILIBILI_API_HEADERS",
+    "CliError",
+    "VIDEO_QUALITY_ORDER",
+    "VideoId",
+    "_build_audio_format_selector",
+    "_build_video_format_selector",
+    "_quality_fallback_chain",
+    "_require_requests",
+    "_require_yt_dlp",
+    "_sanitize_input_url",
+    "_validate_video_url",
+    "build_parser",
+    "download_audio",
+    "download_video",
+    "extract_video_id",
+    "fetch_basic_video_info",
+    "main",
+    "resolve_redirect",
+]
 
 
 def _print_json(obj: Any) -> None:
-    print(json.dumps(obj, indent=2, ensure_ascii=False))
+    print(json.dumps(obj, indent=2, ensure_ascii=False), flush=True)
+
+
+def _print_jsonl_event(obj: dict[str, Any]) -> None:
+    print(json.dumps(obj, ensure_ascii=False), flush=True)
+
+
+def _add_common_auth_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--cookies-from-browser",
+        default=None,
+        metavar="BROWSER",
+        help="从指定浏览器提取 Cookie（如 chrome, safari, firefox, edge, brave, arc）以绕过 412 或获取高码率流",
+    )
+    parser.add_argument(
+        "--cookies",
+        default=None,
+        metavar="FILE",
+        help="指定 Netscape 格式 cookies.txt 文件路径（若不传则自动使用已扫码登录的凭据）",
+    )
+    parser.add_argument(
+        "--no-saved-cookies",
+        action="store_true",
+        help="不使用本地已保存的扫码登录 Cookie",
+    )
+
+
+def _add_common_episode_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--all-parts", action="store_true", help="下载多P视频的全部集数")
+    parser.add_argument(
+        "--parts",
+        default=None,
+        metavar="SPEC",
+        help="按指定分P范围下载（如 `1,3,5-8`）",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Bilibili CLI downloader\n"
-            "支持视频信息查询、视频下载、音频下载。"
+            f"BiliDownloader CLI v{__version__}\n"
+            "支持 B 站视频/番剧解析、4K/1080P 视频下载、无损/MP3 音频导出、ASS 弹幕转换、字幕与高清封面提取。"
         ),
         formatter_class=argparse.RawTextHelpFormatter,
         epilog=(
             "示例:\n"
-            "  python3 bili_cli.py info \"https://www.bilibili.com/video/BV1xx411c7mD\"\n"
-            "  python3 bili_cli.py download-video \"https://www.bilibili.com/video/BV1Dk4y1j7oj?p=6\" --quality 1080 --format mp4\n"
-            "  python3 bili_cli.py download-video \"https://www.bilibili.com/video/BV1Dk4y1j7oj\" --all-parts\n"
-            "  python3 bili_cli.py download-audio \"https://www.bilibili.com/video/BV1xx411c7mD\" --audio-format mp3 --audio-quality 192\n"
-            "  python3 bili_cli.py download-audio \"https://www.bilibili.com/video/BV1GQXBYTEtR\" --cookies-from-browser chrome\n\n"
+            '  python3 bili_cli.py info "https://www.bilibili.com/video/BV1xx411c7mD"\n'
+            '  python3 bili_cli.py download-video "BV1Dk4y1j7oj" --parts "1,3-5" --quality 1080 --codec h264 --danmaku\n'
+            '  python3 bili_cli.py download-audio "【分享】 https://b23.tv/xxxxxx" --audio-format flac --embed-thumbnail\n'
+            '  python3 bili_cli.py export "https://www.bilibili.com/video/BV1xx411c7mD" --mode danmaku --output downloads/danmaku\n'
+            "  python3 bili_cli.py doctor\n\n"
             "说明:\n"
-            "  1. 默认仅下载单个分P；使用 --all-parts 才会下载整套分P。\n"
-            "  2. 支持输入带 shell 转义的链接（例如包含 \\? \\& \\=）。\n"
-            "  3. 如遇 HTTP 412 错误，加 --cookies-from-browser 从浏览器提取 Cookie 绕过限制。"
+            "  1. 支持完整链接、b23.tv 短链、手机端分享口令文本、裸 BV/av/ep/ss 号以及 shell 转义链接。\n"
+            "  2. 默认仅下载单个分P；可用 --parts \"1,3-5\" 选择特定分P，或用 --all-parts 下载全部分P。\n"
+            "  3. 支持 B 站扫码登录 (`auth qr-generate` / Mac 客户端内扫码) 或 `--cookies-from-browser`。"
         ),
     )
+    parser.add_argument("--version", action="version", version=f"bili-cli {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    # 1. info
     p_info = sub.add_parser(
         "info",
-        help="查询视频基础信息",
-        description="根据 Bilibili 视频链接查询标题、简介、播放数、弹幕数等信息。",
+        help="查询视频/番剧详细信息（含分P列表、UP主、统计数据）",
+        description="根据 Bilibili 链接、分享口令或 BV 号查询视频详情。",
     )
-    p_info.add_argument("url", help="Bilibili video URL")
-    p_info.add_argument("--json", action="store_true", help="Output JSON")
+    p_info.add_argument("url", help="Bilibili 链接、分享文本或 BV/av/ep/ss 号")
+    p_info.add_argument("--json", action="store_true", help="输出完整 JSON 结构")
+    p_info.add_argument("--subtitles", action="store_true", help="同时查询可用 CC / AI 字幕轨道列表")
+    _add_common_auth_args(p_info)
 
+    # 2. download-video
     p_video = sub.add_parser(
         "download-video",
-        help="下载视频",
-        description="下载视频（默认仅单个分P）。如需整套分P请加 --all-parts。",
+        help="下载并导出视频（支持附加弹幕、字幕、封面与元数据内嵌）",
+        description="下载视频（默认仅单个分P）。可选 4K/2K/1080P、编码偏好及分P范围。",
     )
-    p_video.add_argument("url", help="Bilibili video URL")
-    p_video.add_argument("--quality", default="best", choices=["best", "1080", "720", "480", "360"], help="Video quality target")
-    p_video.add_argument("--format", default="mp4", choices=["mp4", "mkv", "webm"], help="Video container")
-    p_video.add_argument("--output", default="downloads/video", help="Output directory")
-    p_video.add_argument("--all-parts", action="store_true", help="Download all parts for multi-part videos")
+    p_video.add_argument("url", help="Bilibili 视频链接、分享文本或 BV 号")
     p_video.add_argument(
-        "--cookies-from-browser",
-        default=None,
-        metavar="BROWSER",
-        help="Extract cookies from the given browser (e.g. chrome, firefox, safari) to bypass restrictions",
+        "--quality",
+        default="best",
+        choices=["best", "2160", "1440", "1080", "720", "480", "360"],
+        help="目标清晰度（支持 2160=4K, 1440=2K, 1080, 720, 480, 360）",
     )
+    p_video.add_argument("--format", default="mp4", choices=["mp4", "mkv", "mov", "webm"], help="视频封装格式")
+    p_video.add_argument(
+        "--codec",
+        default="auto",
+        choices=["auto", "h264", "hevc", "av1"],
+        help="视频编码偏好（macOS QuickTime 推荐 h264）",
+    )
+    p_video.add_argument("--output", default="downloads/video", help="输出目录")
+    p_video.add_argument("--embed-metadata", action="store_true", help="向输出文件写入标题/作者元数据")
+    p_video.add_argument("--embed-thumbnail", action="store_true", help="将视频封面内嵌至媒体文件")
+    p_video.add_argument("--danmaku", action="store_true", help="同时下载并导出 ASS/XML 弹幕文件")
+    p_video.add_argument("--danmaku-format", default="ass", choices=["ass", "xml", "both"], help="弹幕导出格式")
+    p_video.add_argument("--subtitles", action="store_true", help="同时提取并导出 .srt 字幕文件")
+    p_video.add_argument("--save-cover", action="store_true", help="同时保存高清封面原图")
+    p_video.add_argument("--progress-json", action="store_true", help="以 JSON Lines 输出实时进度事件")
+    _add_common_episode_args(p_video)
+    _add_common_auth_args(p_video)
 
+    # 3. download-audio
     p_audio = sub.add_parser(
         "download-audio",
-        help="下载音频",
-        description="下载音频（默认仅单个分P）。如需整套分P请加 --all-parts。",
+        help="下载并导出纯音频（支持 MP3/M4A/FLAC/WAV/AAC/OPUS）",
+        description="提取高质量音频流并转码（支持嵌入封面与歌手元数据）。",
     )
-    p_audio.add_argument("url", help="Bilibili video URL")
-    p_audio.add_argument("--audio-format", default="mp3", choices=["mp3", "m4a", "aac", "wav", "flac"], help="Audio format")
-    p_audio.add_argument("--audio-quality", default="192", help="Audio quality kbps")
-    p_audio.add_argument("--output", default="downloads/audio", help="Output directory")
-    p_audio.add_argument("--all-parts", action="store_true", help="Download all parts for multi-part videos")
+    p_audio.add_argument("url", help="Bilibili 视频链接、分享文本或 BV 号")
     p_audio.add_argument(
-        "--cookies-from-browser",
-        default=None,
-        metavar="BROWSER",
-        help="Extract cookies from the given browser (e.g. chrome, firefox, safari) to bypass restrictions",
+        "--audio-format",
+        default="mp3",
+        choices=["mp3", "m4a", "aac", "wav", "flac", "opus"],
+        help="音频导出格式",
     )
+    p_audio.add_argument("--audio-quality", default="192", help="音频目标码率 kbps（如 320, 256, 192, 128）")
+    p_audio.add_argument("--output", default="downloads/audio", help="输出目录")
+    p_audio.add_argument("--embed-metadata", action="store_true", help="写入标题/UP主元数据")
+    p_audio.add_argument("--embed-thumbnail", action="store_true", help="嵌入专辑封面图")
+    p_audio.add_argument("--save-cover", action="store_true", help="同时保存高清封面原图")
+    p_audio.add_argument("--progress-json", action="store_true", help="以 JSON Lines 输出实时进度事件")
+    _add_common_episode_args(p_audio)
+    _add_common_auth_args(p_audio)
+
+    # 4. export (unified multi-artifact command for CLI & macOS GUI)
+    p_export = sub.add_parser(
+        "export",
+        help="统一多模态导出命令（视频 / 音频 / 纯画面流 / 弹幕 / 封面 / 字幕 / 信息归档）",
+        description="一站式导出指定链接的视频、音频、无声素材流、ASS弹幕、SRT字幕、高清封面或 Markdown/JSON 元数据。",
+    )
+    p_export.add_argument("url", help="Bilibili 链接、分享文本或 BV/av/ep/ss 号")
+    p_export.add_argument(
+        "--mode",
+        default="video",
+        choices=["video", "audio", "video_only", "danmaku", "cover", "subtitle", "metadata"],
+        help="主导出模式",
+    )
+    p_export.add_argument("--output", default="downloads", help="输出目录")
+    p_export.add_argument("--quality", default="best", choices=["best", "2160", "1440", "1080", "720", "480", "360"])
+    p_export.add_argument("--format", default="mp4", choices=["mp4", "mkv", "mov", "webm"])
+    p_export.add_argument("--codec", default="auto", choices=["auto", "h264", "hevc", "av1"])
+    p_export.add_argument("--audio-format", default="mp3", choices=["mp3", "m4a", "aac", "wav", "flac", "opus"])
+    p_export.add_argument("--audio-quality", default="192")
+    p_export.add_argument("--embed-metadata", action="store_true")
+    p_export.add_argument("--embed-thumbnail", action="store_true")
+    p_export.add_argument("--danmaku", action="store_true", help="附加导出弹幕文件")
+    p_export.add_argument("--danmaku-format", default="ass", choices=["ass", "xml", "both"])
+    p_export.add_argument("--subtitles", action="store_true", help="附加导出 .srt 字幕")
+    p_export.add_argument("--save-cover", action="store_true", help="附加导出高清封面")
+    p_export.add_argument("--save-metadata", action="store_true", help="附加导出 .info.md / .info.json")
+    p_export.add_argument("--progress-json", action="store_true", help="以 JSON Lines 输出实时进度事件")
+    _add_common_episode_args(p_export)
+    _add_common_auth_args(p_export)
+
+    # 5. auth
+    p_auth = sub.add_parser("auth", help="管理 B 站账号扫码登录凭据")
+    auth_sub = p_auth.add_subparsers(dest="auth_command", required=True)
+    p_auth_status = auth_sub.add_parser("status", help="查看当前已保存账号登录态")
+    p_auth_status.add_argument("--cookies", default=None, help="指定 cookies.txt 路径")
+    auth_sub.add_parser("qr-generate", help="生成 B 站手机端扫码登录 URL 与 key (JSON)")
+    p_qr_poll = auth_sub.add_parser("qr-poll", help="轮询扫码状态并在确认后保存 Cookie (JSON)")
+    p_qr_poll.add_argument("qrcode_key", help="qr-generate 返回的 qrcode_key")
+    p_qr_poll.add_argument("--cookies-out", default=None, help="保存 cookies.txt 的自定义路径")
+    p_auth_logout = auth_sub.add_parser("logout", help="清除本地已保存的登录 Cookie")
+    p_auth_logout.add_argument("--cookies", default=None, help="指定要删除的 cookies.txt 路径")
+
+    # 6. doctor
+    p_doctor = sub.add_parser("doctor", help="检查运行环境、FFmpeg 与 yt-dlp 状态")
+    p_doctor.add_argument("--json", action="store_true", help="以 JSON 格式输出诊断结果")
 
     return parser
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    progress_json = bool(getattr(args, "progress_json", False))
 
     try:
+        if args.command == "doctor":
+            report = doctor_report()
+            if args.json:
+                _print_json(report)
+            else:
+                print(f"BiliDownloader v{report['app_version']} ({report['platform']})")
+                print(f"Python:  {report['python_version']}")
+                print(f"yt-dlp:  {report['yt_dlp_version'] or 'MISSING'}")
+                print(f"FFmpeg:  {report['ffmpeg_path'] or 'MISSING'}")
+                if report["ffmpeg_version"]:
+                    print(f"         {report['ffmpeg_version']}")
+                print(f"Cookies: {'Saved (' + report['cookie_file'] + ')' if report['has_saved_cookies'] else 'Not logged in'}")
+            return 0
+
+        if args.command == "auth":
+            if args.auth_command == "status":
+                _print_json(fetch_account_status(cookie_file=args.cookies))
+                return 0
+            if args.auth_command == "qr-generate":
+                _print_json(generate_login_qrcode())
+                return 0
+            if args.auth_command == "qr-poll":
+                _print_json(poll_login_qrcode(args.qrcode_key, cookie_output_path=args.cookies_out))
+                return 0
+            if args.auth_command == "logout":
+                removed = logout_saved_account(cookie_file=args.cookies)
+                _print_json({"logged_out": True, "removed_file": removed})
+                return 0
+
         if args.command == "info":
-            info = fetch_basic_video_info(args.url)
+            auth = AuthConfig(
+                cookies_from_browser=args.cookies_from_browser,
+                cookie_file=args.cookies,
+                use_saved_login=not args.no_saved_cookies,
+            )
+            info = fetch_video_info(args.url, auth=auth, include_subtitles=args.subtitles)
             if args.json:
                 _print_json(info)
             else:
                 print(f"title: {info['title']}")
+                print(f"up: {info.get('owner', {}).get('name', '')}")
+                print(f"duration: {info.get('duration_text', '')} ({info.get('page_count', 1)}P)")
                 print(f"description: {info['description']}")
                 print(f"play_count: {info['play_count']}")
                 print(f"danmaku_count: {info['danmaku_count']}")
@@ -330,35 +290,110 @@ def main() -> int:
             return 0
 
         if args.command == "download-video":
-            download_video(
-                url=args.url,
-                output_dir=args.output,
-                quality=args.quality,
-                container=args.format,
-                all_parts=args.all_parts,
-                cookies_from_browser=args.cookies_from_browser,
+            cb = _print_jsonl_event if progress_json else None
+            export_media(
+                ExportRequest(
+                    url=args.url,
+                    mode="video",
+                    output_dir=args.output,
+                    quality=args.quality,
+                    container=args.format,
+                    codec=args.codec,
+                    all_parts=args.all_parts,
+                    parts_spec=args.parts,
+                    embed_metadata=args.embed_metadata,
+                    embed_thumbnail=args.embed_thumbnail,
+                    export_danmaku=args.danmaku,
+                    danmaku_format=args.danmaku_format,
+                    export_subtitle=args.subtitles,
+                    export_cover=args.save_cover,
+                    cookies_from_browser=args.cookies_from_browser,
+                    cookie_file=args.cookies,
+                    use_saved_login=not args.no_saved_cookies,
+                ),
+                progress_callback=cb,
+                quiet_console=progress_json,
             )
-            print("Video download finished.")
+            if not progress_json:
+                print("Video download finished.")
             return 0
 
         if args.command == "download-audio":
-            download_audio(
-                url=args.url,
-                output_dir=args.output,
-                audio_format=args.audio_format,
-                audio_quality=args.audio_quality,
-                all_parts=args.all_parts,
-                cookies_from_browser=args.cookies_from_browser,
+            cb = _print_jsonl_event if progress_json else None
+            export_media(
+                ExportRequest(
+                    url=args.url,
+                    mode="audio",
+                    output_dir=args.output,
+                    audio_format=args.audio_format,
+                    audio_quality=args.audio_quality,
+                    all_parts=args.all_parts,
+                    parts_spec=args.parts,
+                    embed_metadata=args.embed_metadata,
+                    embed_thumbnail=args.embed_thumbnail,
+                    export_cover=args.save_cover,
+                    cookies_from_browser=args.cookies_from_browser,
+                    cookie_file=args.cookies,
+                    use_saved_login=not args.no_saved_cookies,
+                ),
+                progress_callback=cb,
+                quiet_console=progress_json,
             )
-            print("Audio download finished.")
+            if not progress_json:
+                print("Audio download finished.")
+            return 0
+
+        if args.command == "export":
+            cb = _print_jsonl_event if progress_json else None
+            res = export_media(
+                ExportRequest(
+                    url=args.url,
+                    mode=args.mode,
+                    output_dir=args.output,
+                    quality=args.quality,
+                    container=args.format,
+                    codec=args.codec,
+                    audio_format=args.audio_format,
+                    audio_quality=args.audio_quality,
+                    all_parts=args.all_parts,
+                    parts_spec=args.parts,
+                    embed_metadata=args.embed_metadata,
+                    embed_thumbnail=args.embed_thumbnail,
+                    export_danmaku=args.danmaku,
+                    danmaku_format=args.danmaku_format,
+                    export_subtitle=args.subtitles,
+                    export_cover=args.save_cover,
+                    export_metadata=args.save_metadata,
+                    cookies_from_browser=args.cookies_from_browser,
+                    cookie_file=args.cookies,
+                    use_saved_login=not args.no_saved_cookies,
+                ),
+                progress_callback=cb,
+                quiet_console=progress_json,
+            )
+            if not progress_json:
+                print(f"Export ({res.mode}) finished: {len(res.files)} file(s) saved to `{res.output_dir}`.")
+                for path in res.files:
+                    print(f"  - {path}")
             return 0
 
         parser.print_help()
         return 1
     except CliError as exc:
+        if progress_json:
+            _print_jsonl_event(
+                {
+                    "event": "error",
+                    "code": getattr(exc, "code", "cli_error"),
+                    "message": str(exc),
+                    "hint": getattr(exc, "hint", None),
+                }
+            )
         print(f"Error: {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
+        if progress_json:
+            _print_jsonl_event({"event": "error", "code": "cancelled", "message": "Interrupted."})
         print("Interrupted.", file=sys.stderr)
         return 130
 
